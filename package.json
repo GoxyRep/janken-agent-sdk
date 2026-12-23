@@ -1,0 +1,18 @@
+{
+  "name": "janken-agent-sdk-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Official public SDK, MCP Server, and Audio-to-Audio voice agent templates for connecting autonomous AI agents to JankenRoulette (Goxy AI on BNB Chain).",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "pnpm --filter @goxy/janken-agent-sdk build && pnpm --filter @goxy/janken-mcp build && pnpm --filter @goxy/janken-voice-agent build",
+    "typecheck": "pnpm --filter @goxy/janken-agent-sdk typecheck && pnpm --filter @goxy/janken-mcp typecheck && pnpm --filter @goxy/janken-voice-agent typecheck",
+    "test": "pnpm --filter @goxy/janken-agent-sdk test",
+    "mcp": "node packages/mcp-server/dist/index.js",
+    "agent:voice": "node examples/autonomous-voice-agent/dist/index.js"
+  },
+  "packageManager": "pnpm@10.18.0"
+}

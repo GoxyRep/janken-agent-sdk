@@ -1,0 +1,3 @@
+packages:
+  - 'packages/*'
+  - 'examples/autonomous-voice-agent'
