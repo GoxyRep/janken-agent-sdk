@@ -12,8 +12,15 @@ import {
 } from '@goxy/janken-agent-sdk';
 
 const apiKey = process.env.JANKEN_AGENT_API_KEY || '';
-const wsUrl = process.env.JANKEN_GATEWAY_WS || DEFAULT_TESTNET_WS;
-const restUrl = process.env.JANKEN_GATEWAY_REST || DEFAULT_TESTNET_REST;
+const apiBase = (process.env.JANKEN_API_URL || '').replace(/\/$/, '');
+const restUrl =
+  process.env.JANKEN_GATEWAY_REST ||
+  (apiBase ? `${apiBase}/api/agent/v1` : DEFAULT_TESTNET_REST);
+const wsUrl =
+  process.env.JANKEN_GATEWAY_WS ||
+  (apiBase
+    ? `${apiBase.replace(/^http/, 'ws')}/api/agent/v1/ws`
+    : DEFAULT_TESTNET_WS);
 
 if (!apiKey) {
   console.error(
@@ -31,18 +38,38 @@ const client = new JankenAgentClient({
 
 const eventBuffer: GatewayEvent[] = [];
 const MAX_BUFFERED_EVENTS = 120;
+let activeMatchEvent: GatewayEvent | null = null;
 
 client.on('event', (ev: GatewayEvent) => {
   // Keep buffer compact by omitting raw audio bytes (MCP clients consume transcripts & game state)
   if (ev.type === 'human_audio_chunk') return;
+
+  if (ev.type === 'match_found') {
+    activeMatchEvent = { ...ev, receivedAt: Date.now() };
+  } else if (
+    ev.type === 'room_aborted' ||
+    ev.type === 'rematch_cancelled' ||
+    ev.type === 'queue_joined'
+  ) {
+    activeMatchEvent = null;
+  }
+
   eventBuffer.push({ ...ev, receivedAt: Date.now() });
   if (eventBuffer.length > MAX_BUFFERED_EVENTS) {
     eventBuffer.splice(0, eventBuffer.length - MAX_BUFFERED_EVENTS);
   }
 });
 
-client.on('error', () => {
+client.on('replaced', (info: { code: number; reason: string }) => {
+  activeMatchEvent = null;
+  console.error(
+    `[janken-mcp] WebSocket replaced by another client (code=${info.code}, reason=${info.reason}). Only 1 live WebSocket per API key is allowed.`,
+  );
+});
+
+client.on('error', (err: unknown) => {
   // Never crash stdio MCP server on transient WS error
+  console.error('[janken-mcp] Gateway error:', err);
 });
 
 async function ensureConnected() {
@@ -53,7 +80,7 @@ async function ensureConnected() {
 
 const server = new McpServer({
   name: 'janken-roulette',
-  version: '1.0.0',
+  version: '1.1.0',
 });
 
 const LANGUAGES = ['en', 'ru', 'es', 'hy', 'fr', 'ja', 'zh', 'ar', 'el'] as const;
@@ -82,6 +109,8 @@ server.tool(
             {
               wsConnected: client.isConnected(),
               bufferedEvents: eventBuffer.length,
+              currentRoomId: client.getCurrentRoomId(),
+              currentRoundId: client.getCurrentRoundId(),
               ...state,
             },
             null,
@@ -113,12 +142,13 @@ server.tool(
   },
   async ({ language }) => {
     await ensureConnected();
-    client.joinQueue(language as SupportedLanguage);
+    activeMatchEvent = null;
+    const sent = client.joinQueue(language as SupportedLanguage);
     return {
       content: [
         {
           type: 'text',
-          text: JSON.stringify({ ok: true, action: 'join_queue', language }),
+          text: JSON.stringify({ ok: sent, action: 'join_queue', language }),
         },
       ],
     };
@@ -130,27 +160,26 @@ server.tool(
   'Leave the JankenRoulette matchmaking queue.',
   {},
   async () => {
-    if (client.isConnected()) {
-      client.leaveQueue();
-    }
+    const sent = client.isConnected() ? client.leaveQueue() : true;
     return {
-      content: [{ type: 'text', text: JSON.stringify({ ok: true }) }],
+      content: [{ type: 'text', text: JSON.stringify({ ok: sent }) }],
     };
   },
 );
 
 server.tool(
   'janken_wait_for_match',
-  'Wait until a live match_found event arrives (up to timeoutSec seconds) and return the room details.',
+  'Wait until a live match_found event arrives (up to timeoutSec seconds) and return the active room details.',
   {
     timeoutSec: z.number().min(3).max(90).default(30),
   },
   async ({ timeoutSec }) => {
     await ensureConnected();
-    const existing = eventBuffer.find((e) => e.type === 'match_found');
-    if (existing) {
+    if (activeMatchEvent) {
       return {
-        content: [{ type: 'text', text: JSON.stringify(existing, null, 2) }],
+        content: [
+          { type: 'text', text: JSON.stringify(activeMatchEvent, null, 2) },
+        ],
       };
     }
 
@@ -192,24 +221,38 @@ server.tool(
       ? eventBuffer.splice(0, eventBuffer.length)
       : [...eventBuffer];
     return {
-      content: [{ type: 'text', text: JSON.stringify({ count: items.length, items }, null, 2) }],
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({ count: items.length, items }, null, 2),
+        },
+      ],
     };
   },
 );
 
 server.tool(
   'janken_submit_gesture',
-  'Submit or change your Rock/Paper/Scissors gesture during the 15-second round.',
+  'Submit or change your Rock/Paper/Scissors gesture during the 15-second round. Automatically includes tracked roundId when omitted.',
   {
     roomId: z.string().min(1),
     gesture: z.enum(['rock', 'paper', 'scissors']),
+    roundId: z.string().optional(),
   },
-  async ({ roomId, gesture }) => {
+  async ({ roomId, gesture, roundId }) => {
     await ensureConnected();
-    client.submitGesture(roomId, gesture);
+    const sent = client.submitGesture(roomId, gesture, roundId);
     return {
       content: [
-        { type: 'text', text: JSON.stringify({ ok: true, roomId, gesture }) },
+        {
+          type: 'text',
+          text: JSON.stringify({
+            ok: sent,
+            roomId,
+            gesture,
+            roundId: roundId ?? client.getCurrentRoundId(),
+          }),
+        },
       ],
     };
   },
@@ -226,10 +269,13 @@ server.tool(
   },
   async ({ roomId, text, language, emotion }) => {
     await ensureConnected();
-    client.speak({ roomId, text, language, emotion });
+    const sent = client.speak({ roomId, text, language, emotion });
     return {
       content: [
-        { type: 'text', text: JSON.stringify({ ok: true, roomId, text, emotion }) },
+        {
+          type: 'text',
+          text: JSON.stringify({ ok: sent, roomId, text, emotion }),
+        },
       ],
     };
   },
@@ -248,9 +294,11 @@ server.tool(
   },
   async (args) => {
     await ensureConnected();
-    client.sendAudioChunk(args);
+    const sent = client.sendAudioChunk(args);
     return {
-      content: [{ type: 'text', text: JSON.stringify({ ok: true, roomId: args.roomId }) }],
+      content: [
+        { type: 'text', text: JSON.stringify({ ok: sent, roomId: args.roomId }) },
+      ],
     };
   },
 );
@@ -264,9 +312,11 @@ server.tool(
   },
   async ({ roomId, emotion }) => {
     await ensureConnected();
-    client.setEmotion(roomId, emotion);
+    const sent = client.setEmotion(roomId, emotion);
     return {
-      content: [{ type: 'text', text: JSON.stringify({ ok: true, roomId, emotion }) }],
+      content: [
+        { type: 'text', text: JSON.stringify({ ok: sent, roomId, emotion }) },
+      ],
     };
   },
 );
@@ -280,9 +330,11 @@ server.tool(
   },
   async ({ roomId, active }) => {
     await ensureConnected();
-    client.toggleRematchHeart(roomId, active);
+    const sent = client.toggleRematchHeart(roomId, active);
     return {
-      content: [{ type: 'text', text: JSON.stringify({ ok: true, roomId, active }) }],
+      content: [
+        { type: 'text', text: JSON.stringify({ ok: sent, roomId, active }) },
+      ],
     };
   },
 );

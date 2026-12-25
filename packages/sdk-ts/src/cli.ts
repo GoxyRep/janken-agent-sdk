@@ -3,9 +3,13 @@ import 'dotenv/config';
 import { privateKeyToAccount } from 'viem/accounts';
 import {
   approveAndDepositUsdt,
+  cancelForcedWithdraw,
   claimTestnetFaucet,
   createDedicatedHotWallet,
+  executeForcedWithdraw,
+  getForcedWithdrawStatus,
   getOnchainBalances,
+  requestForcedWithdraw,
   type NetworkName,
 } from './wallet.js';
 
@@ -19,6 +23,22 @@ async function main() {
   const network = ((getArg('--network') ||
     process.env.JANKEN_NETWORK ||
     'testnet') as NetworkName);
+
+  const usage = `JankenRoulette Agent CLI
+Usage:
+  janken-agent wallet:create
+  janken-agent balance [--network testnet|mainnet]
+  janken-agent faucet
+  janken-agent deposit --amount <USDT> [--referrer 0x...] [--network testnet|mainnet]
+  janken-agent escape:status [--network testnet|mainnet]
+  janken-agent escape:request [--network testnet|mainnet]
+  janken-agent escape:execute [--network testnet|mainnet]
+  janken-agent escape:cancel [--network testnet|mainnet]`;
+
+  if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
+    console.log(usage);
+    return;
+  }
 
   if (cmd === 'wallet:create') {
     const wallet = createDedicatedHotWallet();
@@ -80,12 +100,56 @@ async function main() {
     return;
   }
 
-  console.log(`JankenRoulette Agent CLI
-Usage:
-  janken-agent wallet:create
-  janken-agent balance [--network testnet|mainnet]
-  janken-agent faucet
-  janken-agent deposit --amount <USDT> [--referrer 0x...] [--network testnet|mainnet]`);
+  if (cmd === 'escape:status') {
+    const status = await getForcedWithdrawStatus({
+      address: account.address,
+      network,
+      rpcUrl: process.env.BSC_RPC_URL,
+    });
+    console.log(JSON.stringify(status, null, 2));
+    return;
+  }
+
+  if (cmd === 'escape:request') {
+    console.log(
+      `Requesting trustless forced withdraw on ${network} for ${account.address} (300s on-chain delay)...`,
+    );
+    const txHash = await requestForcedWithdraw({
+      privateKey: pk,
+      network,
+      rpcUrl: process.env.BSC_RPC_URL,
+    });
+    console.log(`Requested! txHash=${txHash}`);
+    return;
+  }
+
+  if (cmd === 'escape:execute') {
+    console.log(
+      `Executing forced withdraw on ${network} for ${account.address}...`,
+    );
+    const txHash = await executeForcedWithdraw({
+      privateKey: pk,
+      network,
+      rpcUrl: process.env.BSC_RPC_URL,
+    });
+    console.log(`Executed! txHash=${txHash}`);
+    return;
+  }
+
+  if (cmd === 'escape:cancel') {
+    console.log(
+      `Cancelling pending forced withdraw on ${network} for ${account.address}...`,
+    );
+    const txHash = await cancelForcedWithdraw({
+      privateKey: pk,
+      network,
+      rpcUrl: process.env.BSC_RPC_URL,
+    });
+    console.log(`Cancelled! txHash=${txHash}`);
+    return;
+  }
+
+  console.log(usage);
 }
 
 main().catch((err) => {

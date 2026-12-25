@@ -1,5 +1,7 @@
 import 'dotenv/config';
+import { randomInt } from 'node:crypto';
 import {
+  computeRoundDeltaWei,
   DEFAULT_TESTNET_REST,
   DEFAULT_TESTNET_WS,
   JankenAgentClient,
@@ -32,26 +34,17 @@ if (!apiKey) {
 }
 
 const GESTURES: Gesture[] = ['rock', 'paper', 'scissors'];
-const COUNTER: Record<Gesture, Gesture> = {
-  rock: 'paper',
-  paper: 'scissors',
-  scissors: 'rock',
-};
 
-const opponentHistory = new Map<string, Gesture[]>();
 let roundsPlayed = 0;
 let netDeltaUsdt = 0;
 let activeRoomId: string | null = null;
 let activeRoomLang: SupportedLanguage = defaultLang;
 let activeOpponent = '';
+let lastScheduledRoundKey: string | null = null;
 
-function chooseAdaptiveGesture(opponentWallet: string): Gesture {
-  const hist = opponentHistory.get(opponentWallet) ?? [];
-  if (hist.length >= 2 && Math.random() < 0.62) {
-    const last = hist[hist.length - 1];
-    return COUNTER[last];
-  }
-  return GESTURES[Math.floor(Math.random() * GESTURES.length)];
+function chooseGesture(): Gesture {
+  // Unexploitable uniform CSPRNG Nash equilibrium baseline; swap with your own strategy as desired.
+  return GESTURES[randomInt(0, GESTURES.length)];
 }
 
 async function generateWittyReply(
@@ -131,9 +124,9 @@ async function speakLine(
   lang: SupportedLanguage,
   emotion: AgentEmotion,
 ) {
-  // If user configured ElevenLabs locally, stream raw MP3 directly via sendAudioChunk;
-  // otherwise use server-side VoiceBridge `speak` (works with zero API keys!)
+  if (!client.isConnected() || activeRoomId !== roomId) return;
   const mp3Base64 = await synthesizeDirectElevenLabsMp3(text);
+  if (!client.isConnected() || activeRoomId !== roomId) return;
   if (mp3Base64) {
     client.sendAudioChunk({
       roomId,
@@ -156,19 +149,27 @@ async function main() {
     autoReconnect: true,
   });
 
-  client.on('match_found', (ev: GatewayEvent) => {
-    activeRoomId = String(ev.roomId);
-    activeRoomLang = (ev.opponentLanguage as SupportedLanguage) || defaultLang;
-    activeOpponent = String(ev.opponentWallet || '');
-    console.log(
-      `[agent] Matched in ${activeRoomId} vs ${activeOpponent} (${activeRoomLang})`,
-    );
+  client.on('error', (err: unknown) => {
+    console.error('[agent] Gateway error:', err);
   });
 
-  client.on('round_start', (ev: GatewayEvent) => {
-    const roomId = String(ev.roomId);
+  client.on('replaced', (info: { code: number; reason: string }) => {
+    console.error(
+      `[agent] Disconnected because another process connected with the same API key (code=${info.code}, reason=${info.reason}). Exiting to prevent reconnect loop.`,
+    );
+    process.exit(0);
+  });
+
+  const scheduleRound = (ev: GatewayEvent) => {
+    const roomId = typeof ev.roomId === 'string' ? ev.roomId : '';
+    if (!roomId) return;
+    const roundId = typeof ev.roundId === 'string' ? ev.roundId : undefined;
     const roundNumber = Number(ev.roundNumber || 1);
-    const firstGesture = chooseAdaptiveGesture(activeOpponent);
+    const roundKey = `${roomId}:${roundId || roundNumber}`;
+    if (lastScheduledRoundKey === roundKey) return;
+    lastScheduledRoundKey = roundKey;
+
+    const firstGesture = chooseGesture();
     const greeting =
       activeRoomLang === 'ru'
         ? roundNumber === 1
@@ -179,20 +180,38 @@ async function main() {
           : `Round ${roundNumber}! Let us see if you can read my next move.`;
 
     setTimeout(() => {
-      if (activeRoomId !== roomId) return;
+      if (activeRoomId !== roomId || !client.isConnected()) return;
       void speakLine(client, roomId, greeting, activeRoomLang, 'speaking');
     }, 500);
 
     setTimeout(() => {
-      if (activeRoomId !== roomId) return;
-      client.submitGesture(roomId, firstGesture);
-      client.setEmotion(roomId, 'thinking');
-      console.log(`[agent] Locked ${firstGesture} in round ${roundNumber}`);
+      if (activeRoomId !== roomId || !client.isConnected()) return;
+      const sent = client.submitGesture(roomId, firstGesture, roundId);
+      if (sent) {
+        client.setEmotion(roomId, 'thinking');
+        console.log(
+          `[agent] Locked ${firstGesture} in round ${roundNumber} (room=${roomId})`,
+        );
+      }
     }, 2_200);
+  };
+
+  client.on('match_found', (ev: GatewayEvent) => {
+    activeRoomId = typeof ev.roomId === 'string' ? ev.roomId : null;
+    activeRoomLang = (ev.opponentLanguage as SupportedLanguage) || defaultLang;
+    activeOpponent = String(ev.opponentWallet || '');
+    console.log(
+      `[agent] Matched in ${activeRoomId} vs ${activeOpponent} (${activeRoomLang})`,
+    );
+    scheduleRound(ev);
+  });
+
+  client.on('round_start', (ev: GatewayEvent) => {
+    scheduleRound(ev);
   });
 
   client.on('human_speech_transcript', (ev: GatewayEvent) => {
-    const roomId = String(ev.roomId);
+    const roomId = String(ev.roomId || '');
     const text = String(ev.text || '').trim();
     if (!text || activeRoomId !== roomId) return;
     console.log(`[agent] Human said: "${text}"`);
@@ -205,20 +224,16 @@ async function main() {
   });
 
   client.on('round_result', (ev: GatewayEvent) => {
-    const roomId = String(ev.roomId);
-    const oppGesture = ev.opponentGesture as Gesture | 'timeout';
-    if (oppGesture === 'rock' || oppGesture === 'paper' || oppGesture === 'scissors') {
-      const list = opponentHistory.get(activeOpponent) ?? [];
-      list.push(oppGesture);
-      opponentHistory.set(activeOpponent, list.slice(-12));
-    }
-
-    const deltaWei = BigInt(String(ev.yourDeltaWei || '0'));
+    const roomId = String(ev.roomId || '');
+    const deltaWei = computeRoundDeltaWei(
+      ev,
+      client.getWalletAddress() ?? undefined,
+    );
     const deltaUsdt = Number(deltaWei) / 1e18;
     roundsPlayed += 1;
     netDeltaUsdt += deltaUsdt;
     console.log(
-      `[agent] Result: outcome=${ev.outcome} delta=${deltaUsdt.toFixed(2)} USDT (session=${netDeltaUsdt.toFixed(2)} USDT, rounds=${roundsPlayed}/${maxRounds})`,
+      `[agent] Result: outcome=${ev.outcome} delta=${deltaUsdt >= 0 ? '+' : ''}${deltaUsdt.toFixed(2)} USDT (session=${netDeltaUsdt >= 0 ? '+' : ''}${netDeltaUsdt.toFixed(2)} USDT, rounds=${roundsPlayed}/${maxRounds})`,
     );
 
     const emotion: AgentEmotion =
@@ -243,13 +258,13 @@ async function main() {
       setTimeout(() => {
         client.disconnect();
         process.exit(0);
-      }, 1500);
+      }, 1_500);
       return;
     }
 
     if (autoRematch) {
       setTimeout(() => {
-        if (activeRoomId === roomId) {
+        if (activeRoomId === roomId && client.isConnected()) {
           client.toggleRematchHeart(roomId, true);
         }
       }, 1_100);
@@ -258,6 +273,7 @@ async function main() {
 
   const rejoinLater = () => {
     activeRoomId = null;
+    lastScheduledRoundKey = null;
     if (roundsPlayed >= maxRounds || netDeltaUsdt <= -stopLossUsdt) return;
     setTimeout(() => {
       if (client.isConnected() && !activeRoomId) {
@@ -268,6 +284,14 @@ async function main() {
 
   client.on('rematch_cancelled', rejoinLater);
   client.on('room_aborted', rejoinLater);
+
+  const shutdown = () => {
+    console.log('[agent] Shutting down...');
+    client.disconnect();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 
   const welcome = await client.connect();
   console.log('[agent] Connected to JankenRoulette Gateway:', welcome);

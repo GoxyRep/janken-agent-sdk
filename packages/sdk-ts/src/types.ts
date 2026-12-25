@@ -11,6 +11,14 @@ export type SupportedLanguage =
 
 export type Gesture = 'rock' | 'paper' | 'scissors';
 
+export type RoundOutcome =
+  | 'player1_win'
+  | 'player2_win'
+  | 'draw'
+  | 'timeout_draw'
+  | 'p1_win'
+  | 'p2_win';
+
 export type AgentEmotion =
   | 'idle'
   | 'listening'
@@ -48,6 +56,7 @@ export interface AgentStateSnapshot {
   inQueue: boolean;
   activeRoom: {
     roomId: string;
+    roundId?: `0x${string}`;
     roundNumber: number;
     opponentWallet: `0x${string}`;
     opponentLanguage: SupportedLanguage;
@@ -57,10 +66,15 @@ export interface AgentStateSnapshot {
     opponentLocked: boolean;
     rematchWindowOpen: boolean;
   } | null;
+  match?: Record<string, unknown> | null;
 }
 
 export interface GatewayEvent {
   type: string;
+  data?: Record<string, unknown>;
+  code?: string;
+  error?: string;
+  message?: string;
   [key: string]: unknown;
 }
 
@@ -69,5 +83,24 @@ export interface JankenClientOptions {
   wsUrl?: string;
   restUrl?: string;
   autoReconnect?: boolean;
+  /**
+   * Auto-reconnect after close code 4001 (REPLACED_BY_NEW_CONNECTION).
+   * Defaults to false so two processes sharing one API key do not enter a reconnect loop.
+   */
+  reconnectOnReplaced?: boolean;
   heartbeatMs?: number;
+  maxReconnectDelayMs?: number;
+}
+
+export interface ForcedWithdrawStatus {
+  address: `0x${string}`;
+  network: 'testnet' | 'mainnet';
+  escrowUsdt: string;
+  pending: boolean;
+  requestedAt: number;
+  delaySeconds: number;
+  availableAt: number;
+  chainTimestamp: number;
+  secondsRemaining: number;
+  readyToExecute: boolean;
 }
